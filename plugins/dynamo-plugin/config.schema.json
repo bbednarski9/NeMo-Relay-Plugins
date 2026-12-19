@@ -12,10 +12,11 @@
         "fixed",
         "last_gap",
         "ewma",
-        "linear"
+        "linear",
+        "quantile"
       ],
       "default": "fixed",
-      "description": "Use the fixed control, session history, or the linear reference."
+      "description": "Use a fixed control, session history, or a configured contextual learner."
     },
     "shadow": {
       "type": "boolean",
@@ -38,7 +39,7 @@
     "learner": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Settings for the linear reference predictor.",
+      "description": "Settings for the configured contextual learner.",
       "properties": {
         "optimizer": {
           "type": "string",
@@ -71,6 +72,13 @@
           "minimum": 1,
           "default": 86400,
           "description": "Upper bound for learner training targets and predictions."
+        },
+        "quantile": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1,
+          "default": 0.5,
+          "description": "Quantile to predict; 0.5 estimates the conditional median."
         }
       }
     }

@@ -42,6 +42,7 @@ issued forecasts separately so state expiry or eviction cannot hide long gaps.
 | `last_gap` | This session's latest valid gap. |
 | `ewma` | A smoothed average of this session's gaps. |
 | `linear` | A linear model with Huber loss to limit outlier gradients. |
+| `quantile` | A conditional percentile estimate trained with pinball loss. |
 
 EWMA means exponentially weighted moving average. Its default update is
 `estimate += 0.2 * (actual_gap - estimate)`. Last-gap and EWMA history belongs
@@ -114,3 +115,10 @@ One repetitive session cannot establish general prediction quality.
 Accurate predictions do not by themselves establish cache savings. A serving
 consumer must use the hint before we can measure changes to retention,
 admission, memory use or request latency.
+
+## Quantile regression
+
+Select `quantile` to test this optional learner. A conditional percentile estimate trained with pinball loss. The default quantile is 0.5, the median. It uses the same features and bounded log-time target as the linear reference.
+
+Its settings are `quantile=0.5`. Keep settings fixed while comparing it with
+the linear reference on the same observed gaps.

@@ -53,7 +53,7 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
         predictor.mode = mode
             .as_str()
             .and_then(PredictionMode::parse)
-            .ok_or("mode must be fixed, last_gap, ewma, or linear")?;
+            .ok_or("unknown prediction mode; see the plugin schema")?;
     }
     if let Some(alpha) = values.get("alpha") {
         predictor.alpha = alpha.as_f64().ok_or("alpha must be a number")?;
