@@ -19,6 +19,10 @@ def build(ctx: Context):
 
 def test(ctx: Context):
     run(["cargo", "test", "--locked", "--release"], cwd=ctx.source)
+    run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "experiments", "-p", "test_*.py"],
+        cwd=ctx.source,
+    )
 
 
 def package(ctx: Context):
