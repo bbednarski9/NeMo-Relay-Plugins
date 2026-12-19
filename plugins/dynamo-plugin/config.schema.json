@@ -2,8 +2,91 @@
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Dynamo request headers",
-  "description": "Enable this plugin to send a fixed next think time of one second.",
+  "description": "Send one second by default, or test an estimate of the idle gap after a response.",
   "type": "object",
   "additionalProperties": false,
-  "properties": {}
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "fixed",
+        "last_gap",
+        "ewma",
+        "linear",
+        "rls"
+      ],
+      "default": "fixed",
+      "description": "Use a fixed control, session history, or a configured contextual learner."
+    },
+    "shadow": {
+      "type": "boolean",
+      "default": true,
+      "description": "Keep sending one second while recording experimental forecasts."
+    },
+    "alpha": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1,
+      "default": 0.2,
+      "description": "Weight assigned to the newest gap in the EWMA estimate."
+    },
+    "min_samples": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 3,
+      "description": "Observed gaps needed before a learned forecast replaces the one-second fallback."
+    },
+    "learner": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Settings for the configured contextual learner.",
+      "properties": {
+        "optimizer": {
+          "type": "string",
+          "enum": [
+            "sgd",
+            "adagrad"
+          ],
+          "default": "adagrad",
+          "description": "Weight-update method for linear regression."
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 0.05
+        },
+        "l2": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0001,
+          "description": "Regularization strength for non-bias weights."
+        },
+        "huber_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.0,
+          "description": "Residual-gradient limit for linear regression."
+        },
+        "max_target_seconds": {
+          "type": "number",
+          "minimum": 1,
+          "default": 86400,
+          "description": "Upper bound for learner training targets and predictions."
+        },
+        "forgetting_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.995,
+          "description": "Weight retained from older observations by RLS."
+        },
+        "initial_covariance": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 10.0,
+          "description": "Initial uncertainty scale for RLS."
+        }
+      }
+    }
+  }
 }
