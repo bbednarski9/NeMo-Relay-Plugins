@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::harness::{HarnessMedians, MEDIAN_WINDOW, validate_harnesses};
 use crate::think_time::{
     Features, LearnerConfig, LearnerKind, OnlineLearner, UpdateOutcome, build_learner,
 };
@@ -17,6 +18,8 @@ pub(crate) enum PredictionMode {
     Fixed,
     LastGap,
     Ewma,
+    GlobalMedian,
+    HarnessMedian,
     Linear,
 }
 
@@ -26,6 +29,8 @@ impl PredictionMode {
             Self::Fixed => "fixed",
             Self::LastGap => "last_gap",
             Self::Ewma => "ewma",
+            Self::GlobalMedian => "global_median",
+            Self::HarnessMedian => "harness_median",
             Self::Linear => "linear",
         }
     }
@@ -41,10 +46,17 @@ impl PredictionMode {
         Self::ALL.into_iter().find(|mode| mode.as_str() == value)
     }
 
-    pub(crate) const ALL: [Self; 4] = [Self::Fixed, Self::LastGap, Self::Ewma, Self::Linear];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Fixed,
+        Self::LastGap,
+        Self::Ewma,
+        Self::GlobalMedian,
+        Self::HarnessMedian,
+        Self::Linear,
+    ];
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PredictorConfig {
     pub(crate) mode: PredictionMode,
     pub(crate) alpha: f64,
@@ -53,6 +65,7 @@ pub(crate) struct PredictorConfig {
     pub(crate) idle_timeout_ms: u64,
     pub(crate) fixed_ms: f64,
     pub(crate) learner: LearnerConfig,
+    pub(crate) harnesses: Vec<String>,
 }
 
 impl Default for PredictorConfig {
@@ -65,6 +78,7 @@ impl Default for PredictorConfig {
             idle_timeout_ms: 86_400_000,
             fixed_ms: 1000.0,
             learner: LearnerConfig::default(),
+            harnesses: Vec::new(),
         }
     }
 }
@@ -74,6 +88,7 @@ pub(crate) struct Prediction {
     pub(crate) estimate_ms: f64,
     pub(crate) samples: u64,
     pub(crate) mode: PredictionMode,
+    pub(crate) source: &'static str,
 }
 
 /// An opaque lifecycle identity; old callbacks cannot complete a replacement session.
@@ -96,6 +111,8 @@ pub(crate) struct ArrivalSnapshot {
     pub(crate) skip_reason: Option<&'static str>,
     pub(crate) update_status: Option<UpdateOutcome>,
     pub(crate) training_target_capped: bool,
+    pub(crate) harness_index: Option<usize>,
+    pub(crate) prior_harness_index: Option<usize>,
 }
 
 impl ArrivalSnapshot {
@@ -122,6 +139,7 @@ struct ActiveRequest {
     arrived_at_ms: u64,
     prediction: Option<Prediction>,
     features: Option<Features>,
+    harness_index: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -130,6 +148,7 @@ struct PendingGap {
     completed_at_ms: u64,
     prediction: Option<Prediction>,
     features: Option<Features>,
+    harness_index: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -167,7 +186,7 @@ impl Session {
         self.last_gap_ms = value;
     }
 
-    fn predict(&self, config: PredictorConfig) -> Option<Prediction> {
+    fn predict(&self, config: &PredictorConfig) -> Option<Prediction> {
         let estimate_ms = match config.mode {
             PredictionMode::Fixed => config.fixed_ms,
             _ if self.samples < config.min_samples => return None,
@@ -179,6 +198,11 @@ impl Session {
             estimate_ms,
             samples: self.samples,
             mode: config.mode,
+            source: if config.mode == PredictionMode::Fixed {
+                "fixed"
+            } else {
+                "session_history"
+            },
         })
     }
 
@@ -205,6 +229,7 @@ pub(crate) struct ThinkTimePredictor {
     sessions: HashMap<String, Session>,
     next_nonce: u64,
     learner: Option<Box<dyn OnlineLearner>>,
+    medians: HarnessMedians,
 }
 
 impl ThinkTimePredictor {
@@ -219,6 +244,16 @@ impl ThinkTimePredictor {
         learner: Option<Box<dyn OnlineLearner>>,
     ) -> Result<Self, String> {
         config.learner.validate()?;
+        validate_harnesses(&config.harnesses)?;
+        if matches!(
+            config.mode,
+            PredictionMode::GlobalMedian | PredictionMode::HarnessMedian
+        ) && config.min_samples > MEDIAN_WINDOW as u64
+        {
+            return Err(format!(
+                "median modes require min_samples <= {MEDIAN_WINDOW}"
+            ));
+        }
         if !config.alpha.is_finite() || config.alpha <= 0.0 || config.alpha > 1.0 {
             return Err("alpha must be finite and in (0, 1]".into());
         }
@@ -242,6 +277,7 @@ impl ThinkTimePredictor {
             sessions: HashMap::new(),
             next_nonce: 1,
             learner,
+            medians: HarnessMedians::default(),
         })
     }
 
@@ -251,6 +287,17 @@ impl ThinkTimePredictor {
         session: &str,
         request: &str,
         at_ms: u64,
+    ) -> ArrivalSnapshot {
+        self.on_arrival_with_harness(session, request, at_ms, None)
+    }
+
+    /// Resolve the prior request under its original harness before predicting the current request.
+    pub(crate) fn on_arrival_with_harness(
+        &mut self,
+        session: &str,
+        request: &str,
+        at_ms: u64,
+        harness: Option<&str>,
     ) -> ArrivalSnapshot {
         if session.is_empty() || request.is_empty() {
             return ArrivalSnapshot {
@@ -268,6 +315,12 @@ impl ThinkTimePredictor {
         let nonce = self.next_nonce;
         self.next_nonce = next_nonce;
         self.make_room(session);
+        let harness_index = harness.and_then(|label| {
+            self.config
+                .harnesses
+                .iter()
+                .position(|known| known == label)
+        });
         let state = self.sessions.entry(session.to_owned()).or_default();
         if state.active.contains_key(request) || state.recent_requests.iter().any(|r| r == request)
         {
@@ -290,7 +343,10 @@ impl ThinkTimePredictor {
 
         state.created_at_ms.get_or_insert(at_ms);
         state.turns = state.turns.saturating_add(1);
-        let mut snapshot = ArrivalSnapshot::default();
+        let mut snapshot = ArrivalSnapshot {
+            harness_index,
+            ..ArrivalSnapshot::default()
+        };
         let mut captured_features = None;
         if at_ms < state.last_event_ms {
             state.pending = None;
@@ -304,12 +360,15 @@ impl ThinkTimePredictor {
             if let Some(pending) = state.pending.take() {
                 let gap = at_ms - pending.completed_at_ms;
                 snapshot.prior_request_id = Some(pending.request);
+                snapshot.prior_harness_index = pending.harness_index;
                 snapshot.error_ms = pending
                     .prediction
                     .as_ref()
                     .map(|p| p.estimate_ms - gap as f64);
                 snapshot.prior_prediction = pending.prediction;
                 snapshot.observed_gap_ms = Some(gap);
+                // A later header must not relabel the gap predicted by the previous request.
+                self.medians.observe(pending.harness_index, gap);
                 if let (Some(model), Some(features)) = (&mut self.learner, pending.features) {
                     let seconds = gap as f64 / 1000.0;
                     let target = seconds.min(self.config.learner.max_target_seconds).ln_1p();
@@ -337,13 +396,32 @@ impl ThinkTimePredictor {
                             estimate_ms,
                             samples,
                             mode: self.config.mode,
+                            source: "learner",
                         });
                     } else {
                         snapshot.skip_reason = Some("invalid_prediction");
                     }
                 }
+            } else if matches!(
+                self.config.mode,
+                PredictionMode::GlobalMedian | PredictionMode::HarnessMedian
+            ) {
+                let index = if self.config.mode == PredictionMode::HarnessMedian {
+                    harness_index
+                } else {
+                    None
+                };
+                snapshot.new_prediction =
+                    self.medians
+                        .predict(index, self.config.min_samples)
+                        .map(|median| Prediction {
+                            estimate_ms: median.estimate_ms,
+                            samples: median.samples,
+                            mode: self.config.mode,
+                            source: median.source,
+                        });
             } else {
-                snapshot.new_prediction = state.predict(self.config);
+                snapshot.new_prediction = state.predict(&self.config);
             }
         }
         state.last_event_ms = state.last_event_ms.max(at_ms);
@@ -354,6 +432,7 @@ impl ThinkTimePredictor {
                 arrived_at_ms: at_ms,
                 prediction: snapshot.new_prediction.clone(),
                 features: captured_features,
+                harness_index,
             },
         );
         snapshot.token = Some(RequestToken {
@@ -412,6 +491,7 @@ impl ThinkTimePredictor {
             completed_at_ms: at_ms,
             prediction: active.prediction.clone(),
             features: active.features,
+            harness_index: active.harness_index,
         });
         CompletionSnapshot {
             pending_prediction: active.prediction,
@@ -963,7 +1043,7 @@ mod tests {
             },
             ..PredictorConfig::default()
         };
-        let mut short_responses = ThinkTimePredictor::new(config).unwrap();
+        let mut short_responses = ThinkTimePredictor::new(config.clone()).unwrap();
         let mut long_responses = ThinkTimePredictor::new(config).unwrap();
         // The traces differ only in response durations, not forecast-time inputs or gap labels.
         for (p, response_duration) in [(&mut short_responses, 10), (&mut long_responses, 10_000)] {
@@ -1082,5 +1162,57 @@ mod tests {
             assert_eq!(prediction.samples, 4);
             assert!(prediction.estimate_ms <= 2000.0 + 1e-9);
         }
+    }
+
+    #[test]
+    fn harness_median_uses_group_then_global_without_session_warmup() {
+        let mut predictor = ThinkTimePredictor::new(PredictorConfig {
+            mode: PredictionMode::HarnessMedian,
+            min_samples: 1,
+            harnesses: vec!["codex".into(), "mini-swe".into()],
+            ..PredictorConfig::default()
+        })
+        .unwrap();
+        let first = predictor.on_arrival_with_harness("a", "a", 0, Some("codex"));
+        assert!(first.new_prediction.is_none());
+        predictor.on_completion(first.token.as_ref().unwrap(), 10);
+        let second = predictor.on_arrival_with_harness("a", "b", 110, Some("codex"));
+        assert_eq!(second.new_prediction.unwrap().source, "harness_median");
+        for (index, label) in [Some("mini-swe"), None, Some("unknown")]
+            .into_iter()
+            .enumerate()
+        {
+            let forecast = predictor
+                .on_arrival_with_harness(&format!("probe-{index}"), "a", 120, label)
+                .new_prediction
+                .unwrap();
+            assert_eq!(forecast.source, "global_median");
+            assert_eq!(forecast.estimate_ms, 100.0);
+        }
+    }
+
+    /// The current header cannot assign a completed gap to a new harness.
+    #[test]
+    fn median_cohort_is_frozen_when_the_request_arrives() {
+        let mut predictor = ThinkTimePredictor::new(PredictorConfig {
+            mode: PredictionMode::HarnessMedian,
+            min_samples: 1,
+            harnesses: vec!["codex".into(), "mini-swe".into()],
+            ..PredictorConfig::default()
+        })
+        .unwrap();
+        let first = predictor.on_arrival_with_harness("s", "a", 0, Some("codex"));
+        predictor.on_completion(first.token.as_ref().unwrap(), 10);
+        let next = predictor.on_arrival_with_harness("s", "b", 110, Some("mini-swe"));
+        assert_eq!(next.harness_index, Some(1));
+        assert_eq!(next.prior_harness_index, Some(0));
+        assert_eq!(
+            predictor.medians.predict(Some(0), 1).unwrap().source,
+            "harness_median"
+        );
+        assert_eq!(
+            predictor.medians.predict(Some(1), 1).unwrap().source,
+            "global_median"
+        );
     }
 }

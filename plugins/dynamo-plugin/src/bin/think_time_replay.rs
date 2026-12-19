@@ -3,6 +3,12 @@
 
 //! Replay recorded request times without reading prompts or using future gap labels.
 
+#[path = "../harness.rs"]
+#[allow(
+    dead_code,
+    reason = "Replay shares the live harness vocabulary and median baselines."
+)]
+mod harness;
 // The native plugin is cdylib-only, so the CLI reuses its private source modules.
 #[path = "../predictor.rs"]
 #[allow(
@@ -745,7 +751,7 @@ mod tests {
                 .as_object()
                 .expect("comparisons")
                 .len(),
-            4
+            PredictionMode::ALL.len()
         );
         for mode in PredictionMode::ALL {
             let result = &summary["comparisons"][mode.as_str()];

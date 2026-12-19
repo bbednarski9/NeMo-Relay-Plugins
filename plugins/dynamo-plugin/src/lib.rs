@@ -3,6 +3,7 @@
 
 //! Dynamo timing hints, with optional estimates of the gap after a response.
 
+mod harness;
 mod predictor;
 mod think_time;
 
@@ -27,6 +28,7 @@ use predictor::{
 };
 
 const NEXT_THINK_TIME: &str = "x-dynamo-next-think-time";
+const HARNESS: &str = "x-nemo-relay-harness";
 const SESSION_ID: &str = "x-dynamo-session-id";
 const SESSION_FINAL: &str = "x-dynamo-session-final";
 const FIXED_SECONDS: &str = "1";
@@ -43,7 +45,7 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
     for key in values.keys() {
         if !matches!(
             key.as_str(),
-            "mode" | "shadow" | "alpha" | "min_samples" | "learner"
+            "mode" | "shadow" | "alpha" | "min_samples" | "learner" | "harnesses"
         ) {
             return Err(format!("Unknown Dynamo plugin setting: {key}"));
         }
@@ -53,7 +55,7 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
         predictor.mode = mode
             .as_str()
             .and_then(PredictionMode::parse)
-            .ok_or("mode must be fixed, last_gap, ewma, or linear")?;
+            .ok_or("unknown prediction mode; see the plugin schema")?;
     }
     if let Some(alpha) = values.get("alpha") {
         predictor.alpha = alpha.as_f64().ok_or("alpha must be a number")?;
@@ -67,11 +69,24 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
         predictor.learner =
             LearnerConfig::parse(learner.as_object().ok_or("learner must be an object")?)?;
     }
+    if let Some(labels) = values.get("harnesses") {
+        predictor.harnesses = labels
+            .as_array()
+            .ok_or("harnesses must be an array of strings")?
+            .iter()
+            .map(|label| {
+                label
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("harnesses must contain strings")
+            })
+            .collect::<Result<_, _>>()?;
+    }
     let shadow = match values.get("shadow") {
         None => true,
         Some(value) => value.as_bool().ok_or("shadow must be a boolean")?,
     };
-    ThinkTimePredictor::new(predictor)?;
+    ThinkTimePredictor::new(predictor.clone())?;
     Ok(Config { predictor, shadow })
 }
 
@@ -100,7 +115,7 @@ fn unique_header<'a>(headers: &'a Map<String, Json>, name: &str) -> Option<&'a s
 fn prediction_json(prediction: Option<&Prediction>) -> Json {
     prediction.map_or(Json::Null, |value| {
         json!({"estimate_ms": value.estimate_ms, "samples": value.samples,
-            "mode": value.mode.as_str(),
+            "mode": value.mode.as_str(), "source": value.source,
             "model_version": value.mode.learner_kind().map(|_| value.samples)})
     })
 }
@@ -112,12 +127,16 @@ fn observe_arrival(
     call_id: &str,
     at_ms: u64,
     session_final: bool,
+    harness: Option<&str>,
 ) -> Option<ArrivalSnapshot> {
     if session_final {
         predictor.close_session(session);
         None
     } else {
-        Some(predictor.on_arrival(session, call_id, at_ms))
+        Some(match harness {
+            Some(label) => predictor.on_arrival_with_harness(session, call_id, at_ms, Some(label)),
+            None => predictor.on_arrival(session, call_id, at_ms),
+        })
     }
 }
 
@@ -132,7 +151,7 @@ struct ObservationState {
 
 impl ObservationState {
     fn new(config: Config, context: &PluginContext<'_>) -> nemo_relay_plugin::Result<Self> {
-        let predictor = ThinkTimePredictor::new(config.predictor)?;
+        let predictor = ThinkTimePredictor::new(config.predictor.clone())?;
         Ok(Self {
             predictor: Mutex::new(predictor),
             runtime: context.runtime(),
@@ -165,9 +184,10 @@ impl ObservationState {
         let session = unique_header(&request.headers, SESSION_ID).map(str::to_owned);
         let session_final = unique_header(&request.headers, SESSION_FINAL)
             .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let harness = unique_header(&request.headers, HARNESS);
         let arrival = session.as_deref().and_then(|session| {
             self.with_predictor(|predictor| {
-                observe_arrival(predictor, session, &call_id, at_ms, session_final)
+                observe_arrival(predictor, session, &call_id, at_ms, session_final, harness)
             })
         });
         let prediction = arrival
@@ -189,6 +209,10 @@ impl ObservationState {
             "prediction_target": "gap_after_current_response",
             "mode": self.config.predictor.mode.as_str(),
             "feature_schema": self.config.predictor.mode.learner_kind().map(|_| FEATURE_SCHEMA),
+            "harness": arrival.as_ref().and_then(|value| value.harness_index)
+                .and_then(|index| self.config.predictor.harnesses.get(index)),
+            "prior_harness": arrival.as_ref().and_then(|value| value.prior_harness_index)
+                .and_then(|index| self.config.predictor.harnesses.get(index)),
             "shadow": self.config.shadow,
             "header_seconds": seconds,
             "header_source": if self.config.shadow { "fixed_shadow" }
@@ -397,7 +421,9 @@ impl Plugin for DynamoPlugin {
                     "mode": state.config.predictor.mode.as_str(),
                     "feature_schema": FEATURE_SCHEMA,
                     "features": FEATURE_NAMES,
-                    "target": "log1p_seconds",
+                    "target": if state.config.predictor.mode.learner_kind().is_some() { "log1p_seconds" } else { "milliseconds" },
+                    "harnesses": state.config.predictor.harnesses,
+                    "median_window": harness::MEDIAN_WINDOW,
                     "learner": state.config.predictor.learner.as_json(),
                     "update_policy": "synchronous_session_history",
                 }),
@@ -556,11 +582,40 @@ mod tests {
     #[test]
     fn final_arrival_censors_prior_gap_and_has_no_late_completion_token() {
         let mut predictor = ThinkTimePredictor::new(PredictorConfig::default()).unwrap();
-        let first = observe_arrival(&mut predictor, "session", "first", 0, false).unwrap();
+        let first = observe_arrival(&mut predictor, "session", "first", 0, false, None).unwrap();
         predictor.on_completion(first.token.as_ref().unwrap(), 10);
-        assert!(observe_arrival(&mut predictor, "session", "final", 20, true).is_none());
-        let next = observe_arrival(&mut predictor, "session", "new", 30, false).unwrap();
+        assert!(observe_arrival(&mut predictor, "session", "final", 20, true, None).is_none());
+        let next = observe_arrival(&mut predictor, "session", "new", 30, false, None).unwrap();
         assert!(next.observed_gap_ms.is_none());
         assert!(!next.gap_observed());
+    }
+
+    #[test]
+    fn configured_harness_header_maps_only_known_unambiguous_labels() {
+        let value = json!({"mode":"harness_median", "harnesses":["codex", "mini-swe"]});
+        let config = parse_config(value.as_object().unwrap()).unwrap();
+        let mut predictor = ThinkTimePredictor::new(config.predictor).unwrap();
+        for (index, headers, expected) in [
+            (0, json!({"X-Nemo-Relay-Harness":"codex"}), Some(0)),
+            (
+                1,
+                json!({HARNESS:"codex", "X-Nemo-Relay-Harness":"mini-swe"}),
+                None,
+            ),
+            (2, json!({HARNESS:7}), None),
+            (3, json!({HARNESS:"unknown"}), None),
+            (4, json!({}), None),
+        ] {
+            let arrival = observe_arrival(
+                &mut predictor,
+                &index.to_string(),
+                "a",
+                0,
+                false,
+                unique_header(headers.as_object().unwrap(), HARNESS),
+            )
+            .unwrap();
+            assert_eq!(arrival.harness_index, expected);
+        }
     }
 }

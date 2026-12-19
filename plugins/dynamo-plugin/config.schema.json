@@ -12,6 +12,8 @@
         "fixed",
         "last_gap",
         "ewma",
+        "global_median",
+        "harness_median",
         "linear"
       ],
       "default": "fixed",
@@ -33,7 +35,7 @@
       "type": "integer",
       "minimum": 1,
       "default": 3,
-      "description": "Observed gaps needed before a learned forecast replaces the one-second fallback."
+      "description": "Observed gaps needed before a learned forecast replaces the one-second fallback. Median modes require at most 256."
     },
     "learner": {
       "type": "object",
@@ -73,6 +75,19 @@
           "description": "Upper bound for learner training targets and predictions."
         }
       }
+    },
+    "harnesses": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[a-z0-9_.-]+$"
+      },
+      "default": [],
+      "description": "Ordered vocabulary for x-nemo-relay-harness labels. Unknown labels use the global baseline."
     }
   }
 }

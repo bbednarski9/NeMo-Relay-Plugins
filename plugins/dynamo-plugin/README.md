@@ -84,3 +84,19 @@ README. See [offline experiments](experiments/README.md) for replay commands.
 A compatible serving consumer must use the hint to establish any admission,
 retention, offload or latency effect. This plugin supplies predictions and
 local observations; it does not manage workers or physical KV cache.
+
+## Median priors
+
+`global_median` predicts the middle of the latest 256 valid gaps across sessions.
+`harness_median` first uses that harness's middle gap, then the global median if
+its group is cold or unknown. If neither has enough observations, the fixed
+hint is used. Median modes require `min_samples` between 1 and 256.
+
+Supply `x-nemo-relay-harness` with each live request and configure its explicit,
+ordered vocabulary using `harnesses = ["codex", "mini-swe"]`. At most eight
+unique labels are allowed; each uses 1–64 lowercase ASCII letters, digits,
+`-`, `_` or `.`. Unknown labels do not grow state. The harness attached to the
+original forecast owns its later observed gap.
+
+These are bounded timing baselines. They do not change contextual learner inputs
+or make Dynamo retain cache. Unlabeled replay traffic uses the global fallback.

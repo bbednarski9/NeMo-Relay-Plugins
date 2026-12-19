@@ -60,13 +60,16 @@ def smoke(bundle: Path, relay: Path):
             if values != ["1"]:
                 raise AssertionError(f"expected a single one-second hint, got {values!r}")
     learned_smoke(bundle, relay, response, request)
+    harness_median_smoke(bundle, relay, response, request)
     pooled_learner_smoke(bundle, relay, response, request)
     streaming_smoke(bundle, relay, response, request)
 
 
-def session_request(url, body, session, *, final=False):
+def session_request(url, body, session, *, final=False, harness=None):
     """Send a stable explicit session identity through the installed gateway."""
     headers = {"Content-Type": "application/json", "x-nemo-relay-session-id": session}
+    if harness is not None:
+        headers["x-nemo-relay-harness"] = harness
     if final:
         headers["x-dynamo-session-final"] = "true"
     return Request(url, data=json.dumps(body).encode(), headers=headers)
@@ -119,6 +122,55 @@ def learned_smoke(bundle, relay, response, request):
                 send(final=True)
                 if send() != ["1"]:
                     raise AssertionError("a known session end did not discard the old session")
+
+
+def harness_median_smoke(bundle, relay, response, request):
+    """Prove the installed gateway carries harness metadata and keeps cohorts distinct."""
+    with json_http_fixture(response) as provider:
+        with installed_relay_gateway(
+            bundle,
+            relay,
+            {
+                "mode": "harness_median",
+                "shadow": False,
+                "min_samples": 1,
+                "harnesses": ["codex", "mini-swe"],
+            },
+            gateway_args=("--openai-base-url", provider.url + "/v1"),
+            approve_artifact=True,
+        ) as gateway:
+            url = gateway.url + "/v1/chat/completions"
+
+            def send(session, harness=None):
+                with urlopen(
+                    session_request(url, request, session, harness=harness), timeout=30
+                ) as r:
+                    actual = json.load(r)
+                if actual["choices"][0]["message"] != response["choices"][0]["message"]:
+                    raise AssertionError("harness metadata changed the model response")
+                values = provider.calls[-1][1].get_all("x-dynamo-next-think-time")
+                if len(values or []) != 1:
+                    raise AssertionError(f"expected exactly one harness-based hint: {values!r}")
+                return float(values[0])
+
+            if send("fast", "codex") != 1:
+                raise AssertionError("empty median windows must use the fixed fallback")
+            time.sleep(0.04)
+            fast = send("fast", "codex")
+            # A fresh session with a known group reuses that group's median immediately.
+            if send("fast-probe", "codex") != fast:
+                raise AssertionError("a new session did not reuse its harness median")
+            send("slow", "mini-swe")
+            time.sleep(fast + 0.1)
+            slow = send("slow", "mini-swe")
+            if slow <= fast:
+                raise AssertionError("distinct harness gaps were combined")
+            if send("another-fast-probe", "codex") != fast:
+                raise AssertionError("one harness changed the other harness's median")
+            unknown = send("unknown", "new-harness")
+            missing = send("missing")
+            if unknown != missing or not fast < unknown < slow:
+                raise AssertionError("unknown and missing labels must use the same global median")
 
 
 def pooled_learner_smoke(bundle, relay, response, request):

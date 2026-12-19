@@ -114,3 +114,10 @@ One repetitive session cannot establish general prediction quality.
 Accurate predictions do not by themselves establish cache savings. A serving
 consumer must use the hint before we can measure changes to retention,
 admission, memory use or request latency.
+
+## Median controls
+
+Replay includes `global_median` and `harness_median`. Without per-request harness
+labels the latter uses the global fallback, so both produce the same estimate.
+The live plugin can group its median through an explicit configured harness
+header. These controls store up to 256 raw-millisecond observations per window.
