@@ -4,8 +4,10 @@
 //! Bounded online regressors sharing request-time features and a log-seconds target.
 
 mod linear;
+mod rls;
 
 use linear::LinearRegressor;
+use rls::RlsRegressor;
 use serde_json::{Map, Value, json};
 
 pub(crate) const FEATURE_COUNT: usize = 8;
@@ -36,6 +38,8 @@ pub(crate) struct LearnerConfig {
     pub(crate) learning_rate: f64,
     pub(crate) l2: f64,
     pub(crate) huber_delta: f64,
+    pub(crate) forgetting_factor: f64,
+    pub(crate) initial_covariance: f64,
     pub(crate) max_target_seconds: f64,
 }
 
@@ -46,6 +50,8 @@ impl Default for LearnerConfig {
             learning_rate: 0.05,
             l2: 0.0001,
             huber_delta: 1.0,
+            forgetting_factor: 0.995,
+            initial_covariance: 10.0,
             max_target_seconds: 86_400.0,
         }
     }
@@ -63,6 +69,15 @@ impl LearnerConfig {
         }
         if !self.l2.is_finite() || self.l2 < 0.0 {
             return Err("learner.l2 must be finite and nonnegative".into());
+        }
+        if !self.forgetting_factor.is_finite()
+            || self.forgetting_factor <= 0.0
+            || self.forgetting_factor > 1.0
+        {
+            return Err("learner.forgetting_factor must be in (0, 1]".into());
+        }
+        if !self.initial_covariance.is_finite() || self.initial_covariance <= 0.0 {
+            return Err("learner.initial_covariance must be finite and positive".into());
         }
         if !self.max_target_seconds.is_finite()
             || self.max_target_seconds < 1.0
@@ -90,6 +105,8 @@ impl LearnerConfig {
                 "learning_rate" => &mut config.learning_rate,
                 "l2" => &mut config.l2,
                 "huber_delta" => &mut config.huber_delta,
+                "forgetting_factor" => &mut config.forgetting_factor,
+                "initial_covariance" => &mut config.initial_covariance,
                 "max_target_seconds" => &mut config.max_target_seconds,
                 _ => return Err(format!("unknown learner setting: {name}")),
             };
@@ -107,6 +124,8 @@ impl LearnerConfig {
             "learning_rate": self.learning_rate,
             "l2": self.l2,
             "huber_delta": self.huber_delta,
+            "forgetting_factor": self.forgetting_factor,
+            "initial_covariance": self.initial_covariance,
             "max_target_seconds": self.max_target_seconds,
         })
     }
@@ -142,12 +161,14 @@ pub(crate) trait OnlineLearner: Send + std::fmt::Debug + 'static {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LearnerKind {
     Linear,
+    Rls,
 }
 
 /// Construct a configured built-in model after its settings have been validated.
 pub(crate) fn build_learner(kind: LearnerKind, config: LearnerConfig) -> Box<dyn OnlineLearner> {
     match kind {
         LearnerKind::Linear => Box::new(LinearRegressor::new(config)),
+        LearnerKind::Rls => Box::new(RlsRegressor::new(config)),
     }
 }
 
@@ -194,6 +215,28 @@ mod tests {
                 LearnerConfig::parse(value.as_object().unwrap()).is_err(),
                 "{value}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod optional_rls_config_tests {
+    use super::*;
+
+    #[test]
+    fn learner_settings_round_trip_and_reject_invalid_values() {
+        let settings = json!({"forgetting_factor": 0.995, "initial_covariance": 10.0});
+        let config = LearnerConfig::parse(settings.as_object().unwrap()).unwrap();
+        let encoded = config.as_json();
+        for (key, value) in settings.as_object().unwrap() {
+            assert_eq!(encoded[key], *value);
+        }
+        for invalid in [
+            json!({"forgetting_factor":0}),
+            json!({"forgetting_factor":1.1}),
+            json!({"initial_covariance":0}),
+        ] {
+            assert!(LearnerConfig::parse(invalid.as_object().unwrap()).is_err());
         }
     }
 }

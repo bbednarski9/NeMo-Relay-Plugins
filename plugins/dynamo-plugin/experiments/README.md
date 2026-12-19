@@ -42,6 +42,7 @@ issued forecasts separately so state expiry or eviction cannot hide long gaps.
 | `last_gap` | This session's latest valid gap. |
 | `ewma` | A smoothed average of this session's gaps. |
 | `linear` | A linear model with Huber loss to limit outlier gradients. |
+| `rls` | A discounted least-squares model with a fixed ridge prior. |
 
 EWMA means exponentially weighted moving average. Its default update is
 `estimate += 0.2 * (actual_gap - estimate)`. Last-gap and EWMA history belongs
@@ -114,3 +115,10 @@ One repetitive session cannot establish general prediction quality.
 Accurate predictions do not by themselves establish cache savings. A serving
 consumer must use the hint before we can measure changes to retention,
 admission, memory use or request latency.
+
+## Discounted least squares
+
+Select `rls` to test this optional learner. A discounted least-squares model with a fixed ridge prior. It updates running statistics and solves a small fixed-width system. It is a separate challenger to gradient-based linear regression; it does not expose calibrated uncertainty.
+
+Its settings are `forgetting_factor=0.995`, `initial_covariance=10.0`. Keep settings fixed while comparing it with
+the linear reference on the same observed gaps.

@@ -123,7 +123,7 @@ def learned_smoke(bundle, relay, response, request):
 
 def pooled_learner_smoke(bundle, relay, response, request):
     """Each model must send a bounded learned hint and reuse learning across sessions."""
-    cases = [(mode, False) for mode in ("linear",)]
+    cases = [(mode, False) for mode in ("linear", "rls")]
     cases.append(("linear", True))
     for mode, shadow in cases:
         with json_http_fixture(response) as provider:

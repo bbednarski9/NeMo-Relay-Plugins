@@ -12,10 +12,11 @@
         "fixed",
         "last_gap",
         "ewma",
-        "linear"
+        "linear",
+        "rls"
       ],
       "default": "fixed",
-      "description": "Use the fixed control, session history, or the linear reference."
+      "description": "Use a fixed control, session history, or a configured contextual learner."
     },
     "shadow": {
       "type": "boolean",
@@ -38,7 +39,7 @@
     "learner": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Settings for the linear reference predictor.",
+      "description": "Settings for the configured contextual learner.",
       "properties": {
         "optimizer": {
           "type": "string",
@@ -71,6 +72,19 @@
           "minimum": 1,
           "default": 86400,
           "description": "Upper bound for learner training targets and predictions."
+        },
+        "forgetting_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.995,
+          "description": "Weight retained from older observations by RLS."
+        },
+        "initial_covariance": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 10.0,
+          "description": "Initial uncertainty scale for RLS."
         }
       }
     }

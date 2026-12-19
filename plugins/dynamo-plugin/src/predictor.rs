@@ -18,6 +18,7 @@ pub(crate) enum PredictionMode {
     LastGap,
     Ewma,
     Linear,
+    Rls,
 }
 
 impl PredictionMode {
@@ -27,12 +28,14 @@ impl PredictionMode {
             Self::LastGap => "last_gap",
             Self::Ewma => "ewma",
             Self::Linear => "linear",
+            Self::Rls => "rls",
         }
     }
 
     pub(crate) fn learner_kind(self) -> Option<LearnerKind> {
         match self {
             Self::Linear => Some(LearnerKind::Linear),
+            Self::Rls => Some(LearnerKind::Rls),
             _ => None,
         }
     }
@@ -41,7 +44,13 @@ impl PredictionMode {
         Self::ALL.into_iter().find(|mode| mode.as_str() == value)
     }
 
-    pub(crate) const ALL: [Self; 4] = [Self::Fixed, Self::LastGap, Self::Ewma, Self::Linear];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Fixed,
+        Self::LastGap,
+        Self::Ewma,
+        Self::Linear,
+        Self::Rls,
+    ];
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1082,5 +1091,30 @@ mod tests {
             assert_eq!(prediction.samples, 4);
             assert!(prediction.estimate_ms <= 2000.0 + 1e-9);
         }
+    }
+}
+
+#[cfg(test)]
+mod optional_rls_integration_tests {
+    use super::*;
+
+    #[test]
+    fn revealed_gap_trains_and_predicts_the_optional_mode() {
+        assert_eq!(PredictionMode::parse("rls"), Some(PredictionMode::Rls));
+        let mut predictor = ThinkTimePredictor::new(PredictorConfig {
+            mode: PredictionMode::Rls,
+            min_samples: 1,
+            ..PredictorConfig::default()
+        })
+        .unwrap();
+        let first = predictor.on_arrival("s", "first", 0);
+        assert!(first.new_prediction.is_none());
+        predictor.on_completion(first.token.as_ref().unwrap(), 10);
+        let second = predictor.on_arrival("s", "second", 110);
+        assert_eq!(second.observed_gap_ms, Some(100));
+        assert!(second.model_updated());
+        let forecast = second.new_prediction.unwrap();
+        assert_eq!(forecast.mode, PredictionMode::Rls);
+        assert!(forecast.estimate_ms.is_finite() && forecast.estimate_ms >= 0.0);
     }
 }
