@@ -45,7 +45,13 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
     for key in values.keys() {
         if !matches!(
             key.as_str(),
-            "mode" | "shadow" | "alpha" | "min_samples" | "learner" | "harnesses"
+            "mode"
+                | "shadow"
+                | "alpha"
+                | "min_samples"
+                | "learner"
+                | "harnesses"
+                | "harness_feature"
         ) {
             return Err(format!("Unknown Dynamo plugin setting: {key}"));
         }
@@ -81,6 +87,9 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
                     .ok_or("harnesses must contain strings")
             })
             .collect::<Result<_, _>>()?;
+    }
+    if let Some(value) = values.get("harness_feature") {
+        predictor.harness_feature = value.as_bool().ok_or("harness_feature must be a boolean")?;
     }
     let shadow = match values.get("shadow") {
         None => true,
@@ -213,6 +222,7 @@ impl ObservationState {
                 .and_then(|index| self.config.predictor.harnesses.get(index)),
             "prior_harness": arrival.as_ref().and_then(|value| value.prior_harness_index)
                 .and_then(|index| self.config.predictor.harnesses.get(index)),
+            "harness_feature": self.config.predictor.harness_feature,
             "shadow": self.config.shadow,
             "header_seconds": seconds,
             "header_source": if self.config.shadow { "fixed_shadow" }
@@ -423,6 +433,7 @@ impl Plugin for DynamoPlugin {
                     "features": FEATURE_NAMES,
                     "target": if state.config.predictor.mode.learner_kind().is_some() { "log1p_seconds" } else { "milliseconds" },
                     "harnesses": state.config.predictor.harnesses,
+                    "harness_feature": state.config.predictor.harness_feature,
                     "median_window": harness::MEDIAN_WINDOW,
                     "learner": state.config.predictor.learner.as_json(),
                     "update_policy": "synchronous_session_history",
@@ -528,6 +539,8 @@ mod tests {
             json!({"alpha":0}),
             json!({"min_samples":0}),
             json!({"unexpected":true}),
+            json!({"harness_feature":true}),
+            json!({"harness_feature":"true"}),
         ] {
             assert!(parse_config(value.as_object().unwrap()).is_err());
         }

@@ -100,3 +100,20 @@ original forecast owns its later observed gap.
 
 These are bounded timing baselines. They do not change contextual learner inputs
 or make Dynamo retain cache. Unlabeled replay traffic uses the global fallback.
+
+## Harness input for contextual predictions
+
+Set `harness_feature = true` to give the contextual predictor the configured
+harness category as an input. This requires a nonempty `harnesses` vocabulary.
+It defaults off. The first eight timing inputs stay unchanged; eight fixed
+category slots follow them. A known harness sets one slot to one. Unknown,
+missing or ambiguous labels leave every category slot zero.
+
+The input width stays 16 whether the feature is on or off. Labels are never
+inferred from prompts or model names. The request-time input vector stays
+frozen until the following gap becomes known. This is a controlled feature
+comparison, not a claim that harness identity improves real workloads.
+
+The replay tool accepts explicit per-request `harness` labels and can score
+held-out sessions while learning chronologically from already-revealed labels.
+See the experiment guide for the paired with/without comparison command.

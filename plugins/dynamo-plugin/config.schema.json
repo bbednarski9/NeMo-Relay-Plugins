@@ -88,6 +88,11 @@
       },
       "default": [],
       "description": "Ordered vocabulary for x-nemo-relay-harness labels. Unknown labels use the global baseline."
+    },
+    "harness_feature": {
+      "type": "boolean",
+      "default": false,
+      "description": "Add the configured harness category to contextual prediction. Requires a nonempty harness vocabulary."
     }
   }
 }

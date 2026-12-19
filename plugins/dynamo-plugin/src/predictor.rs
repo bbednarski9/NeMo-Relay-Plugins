@@ -7,7 +7,8 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::harness::{HarnessMedians, MEDIAN_WINDOW, validate_harnesses};
 use crate::think_time::{
-    Features, LearnerConfig, LearnerKind, OnlineLearner, UpdateOutcome, build_learner,
+    FEATURE_COUNT, Features, HISTORY_FEATURE_COUNT, LearnerConfig, LearnerKind, OnlineLearner,
+    UpdateOutcome, build_learner,
 };
 
 const MAX_INFLIGHT_PER_SESSION: usize = 64;
@@ -66,6 +67,7 @@ pub(crate) struct PredictorConfig {
     pub(crate) fixed_ms: f64,
     pub(crate) learner: LearnerConfig,
     pub(crate) harnesses: Vec<String>,
+    pub(crate) harness_feature: bool,
 }
 
 impl Default for PredictorConfig {
@@ -79,6 +81,7 @@ impl Default for PredictorConfig {
             fixed_ms: 1000.0,
             learner: LearnerConfig::default(),
             harnesses: Vec::new(),
+            harness_feature: false,
         }
     }
 }
@@ -210,7 +213,8 @@ impl Session {
     fn features(&self, at_ms: u64, config: LearnerConfig) -> Features {
         let time_scale = config.max_target_seconds.ln_1p();
         let time_feature = |value_ms: f64| (value_ms / 1000.0).ln_1p().min(time_scale) / time_scale;
-        [
+        let mut features = [0.0; FEATURE_COUNT];
+        features[..HISTORY_FEATURE_COUNT].copy_from_slice(&[
             1.0,
             if self.samples > 0 { 1.0 } else { 0.0 },
             time_feature(self.last_gap_ms),
@@ -219,7 +223,8 @@ impl Session {
             (self.turns as f64).ln_1p().min(1001.0_f64.ln()) / 1001.0_f64.ln(),
             time_feature(at_ms.saturating_sub(self.created_at_ms.unwrap_or(at_ms)) as f64),
             time_feature(self.last_response_ms as f64),
-        ]
+        ]);
+        features
     }
 }
 
@@ -245,6 +250,9 @@ impl ThinkTimePredictor {
     ) -> Result<Self, String> {
         config.learner.validate()?;
         validate_harnesses(&config.harnesses)?;
+        if config.harness_feature && config.harnesses.is_empty() {
+            return Err("harness_feature requires at least one configured harness".into());
+        }
         if matches!(
             config.mode,
             PredictionMode::GlobalMedian | PredictionMode::HarnessMedian
@@ -380,7 +388,12 @@ impl ThinkTimePredictor {
                 state.observe(gap, self.config.alpha);
             }
             if let Some(model) = &self.learner {
-                let features = state.features(at_ms, self.config.learner);
+                let mut features = state.features(at_ms, self.config.learner);
+                if self.config.harness_feature
+                    && let Some(index) = harness_index
+                {
+                    features[HISTORY_FEATURE_COUNT + index] = 1.0;
+                }
                 // The vector belongs to this request; keep it until its future gap is revealed.
                 captured_features = Some(features);
                 // Synchronous ownership keeps this prediction and sample count consistent.
@@ -1214,5 +1227,72 @@ mod tests {
             predictor.medians.predict(Some(1), 1).unwrap().source,
             "global_median"
         );
+    }
+
+    #[test]
+    fn harness_features_and_gap_cohorts_are_frozen_at_request_arrival() {
+        use std::sync::{Arc, Mutex};
+
+        let labels = Arc::new(Mutex::new(Vec::new()));
+        let mut predictor = ThinkTimePredictor::with_learner(
+            PredictorConfig {
+                mode: PredictionMode::Linear,
+                min_samples: 1,
+                harnesses: vec!["codex".into(), "mini-swe".into()],
+                harness_feature: true,
+                ..PredictorConfig::default()
+            },
+            Some(Box::new(RecordingLearner {
+                labels: Arc::clone(&labels),
+            })),
+        )
+        .unwrap();
+        let first = predictor.on_arrival_with_harness("s", "a", 0, Some("codex"));
+        assert_eq!(first.harness_index, Some(0));
+        predictor.on_completion(first.token.as_ref().unwrap(), 10);
+        let next = predictor.on_arrival_with_harness("s", "b", 110, Some("mini-swe"));
+        assert_eq!(next.harness_index, Some(1));
+        assert_eq!(next.prior_harness_index, Some(0));
+        let recorded = labels.lock().unwrap();
+        let frozen = recorded[0].0;
+        assert_eq!(frozen[HISTORY_FEATURE_COUNT], 1.0);
+        assert_eq!(frozen[HISTORY_FEATURE_COUNT + 1], 0.0);
+        let current = predictor.sessions["s"].active["b"].features.unwrap();
+        assert_eq!(current[HISTORY_FEATURE_COUNT], 0.0);
+        assert_eq!(current[HISTORY_FEATURE_COUNT + 1], 1.0);
+        assert_eq!(
+            predictor.medians.predict(Some(0), 1).unwrap().source,
+            "harness_median"
+        );
+        assert_eq!(
+            predictor.medians.predict(Some(1), 1).unwrap().source,
+            "global_median"
+        );
+    }
+
+    #[test]
+    fn optional_harness_features_do_not_guess_missing_or_unknown_labels() {
+        for (enabled, label, expected_index) in [
+            (false, Some("codex"), Some(0)),
+            (true, None, None),
+            (true, Some("unknown"), None),
+            (true, Some("Codex"), None),
+        ] {
+            let mut predictor = ThinkTimePredictor::new(PredictorConfig {
+                mode: PredictionMode::Linear,
+                harnesses: vec!["codex".into()],
+                harness_feature: enabled,
+                ..PredictorConfig::default()
+            })
+            .unwrap();
+            let arrival = predictor.on_arrival_with_harness("s", "a", 0, label);
+            assert_eq!(arrival.harness_index, expected_index);
+            let features = predictor.sessions["s"].active["a"].features.unwrap();
+            assert!(
+                features[HISTORY_FEATURE_COUNT..]
+                    .iter()
+                    .all(|value| *value == 0.0)
+            );
+        }
     }
 }
