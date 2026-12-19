@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(test)]
+mod think_time;
+
+#[cfg(test)]
+mod predictor;
+
 use nemo_relay_plugin::{Json, LlmRequestInterceptOutcome, Plugin, PluginContext, PluginFuture};
 use serde_json::Map;
 

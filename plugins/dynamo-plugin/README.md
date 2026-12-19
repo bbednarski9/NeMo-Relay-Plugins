@@ -20,6 +20,38 @@ any existing value for this header, regardless of capitalization. It leaves
 the message body and other headers alone. It applies to all model destinations
 in its scope, so enable it where you want to send this hint.
 
+## Session timing
+
+The timing core measures the wait between a successful response ending and the
+same session's next request. It saves each forecast and its inputs when the
+request arrives. The next arrival reveals the actual wait, which is used to
+score that forecast and then train the model.
+
+Fixed one-second, last-wait and smoothed-average (EWMA) estimates provide
+baselines for the linear model. An observed wait still counts when the model
+rejects its training update.
+
+Failed responses, overlapping requests and expired state do not supply training
+samples. Session state is bounded; its expiry is separate from a serving
+engine's KV-cache lifetime. Tests cover event ordering, late callbacks,
+cancellation and independent sessions.
+
+This core is exercised under `#[cfg(test)]`. The installed plugin still sends
+the fixed one-second hint and exposes no prediction settings.
+
+## Prediction interface
+
+The internal `think_time` namespace contains a small predictor interface and
+its private linear reference implementation. Predictions and labels use
+`log1p(seconds)`. A single `update` method reports whether the complete example
+was applied or rejected, without inferring acceptance from a counter.
+
+Tests cover the optimizer arithmetic, bounded inputs and preservation of both
+weights and optimizer history when a later coordinate overflows.
+
+These APIs do not change the installed plugin: it still sends the fixed
+one-second header and exposes no prediction settings.
+
 ## Build and test
 
 From the repository root, run:
