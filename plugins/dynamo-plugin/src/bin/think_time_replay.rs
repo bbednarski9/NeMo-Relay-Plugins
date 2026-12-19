@@ -745,7 +745,7 @@ mod tests {
                 .as_object()
                 .expect("comparisons")
                 .len(),
-            4
+            PredictionMode::ALL.len()
         );
         for mode in PredictionMode::ALL {
             let result = &summary["comparisons"][mode.as_str()];

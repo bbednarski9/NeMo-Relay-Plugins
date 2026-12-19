@@ -12,10 +12,11 @@
         "fixed",
         "last_gap",
         "ewma",
-        "linear"
+        "linear",
+        "adaptive_tree"
       ],
       "default": "fixed",
-      "description": "Use the fixed control, session history, or the linear reference."
+      "description": "Use a fixed control, session history, or a configured contextual learner."
     },
     "shadow": {
       "type": "boolean",
@@ -38,7 +39,7 @@
     "learner": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Settings for the linear reference predictor.",
+      "description": "Settings for the configured contextual learner.",
       "properties": {
         "optimizer": {
           "type": "string",
@@ -71,6 +72,44 @@
           "minimum": 1,
           "default": 86400,
           "description": "Upper bound for learner training targets and predictions."
+        },
+        "tree_max_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 4
+        },
+        "tree_grace_period": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615,
+          "default": 64,
+          "description": "New leaf observations between split attempts."
+        },
+        "tree_min_leaf_samples": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807,
+          "default": 16,
+          "description": "Minimum observations on each side of a proposed split."
+        },
+        "tree_split_confidence": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1,
+          "default": 1e-05
+        },
+        "tree_tie_threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.05
+        },
+        "tree_drift_threshold": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 5.0,
+          "description": "Page-Hinkley threshold for resetting the adaptive tree."
         }
       }
     }

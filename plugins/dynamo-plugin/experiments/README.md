@@ -42,6 +42,7 @@ issued forecasts separately so state expiry or eviction cannot hide long gaps.
 | `last_gap` | This session's latest valid gap. |
 | `ewma` | A smoothed average of this session's gaps. |
 | `linear` | A linear model with Huber loss to limit outlier gradients. |
+| `adaptive_tree` | A bounded histogram regression tree with loss-based drift resets. |
 
 EWMA means exponentially weighted moving average. Its default update is
 `estimate += 0.2 * (actual_gap - estimate)`. Last-gap and EWMA history belongs
@@ -114,3 +115,10 @@ One repetitive session cannot establish general prediction quality.
 Accurate predictions do not by themselves establish cache savings. A serving
 consumer must use the hint before we can measure changes to retention,
 admission, memory use or request latency.
+
+## Adaptive regression tree
+
+Select `adaptive_tree` to test this optional learner. A bounded histogram regression tree with loss-based drift resets. It tests nonlinear timing patterns while limiting depth to four and state to 31 nodes. It is an experimental bounded tree, not a full adaptive random forest.
+
+Its settings are `tree_max_depth=4`, `tree_grace_period=64`, `tree_min_leaf_samples=16`, `tree_split_confidence=0.00001`, `tree_tie_threshold=0.05`, `tree_drift_threshold=5.0`. Keep settings fixed while comparing it with
+the linear reference on the same observed gaps.

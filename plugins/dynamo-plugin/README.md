@@ -15,6 +15,7 @@ request. They run on the CPU inside Relay and need no Dynamo Rust dependency.
 | `last_gap` | This session's latest valid gap. |
 | `ewma` | Smoothed average of this session's valid gaps. |
 | `linear` | Shared linear reference with Huber loss on log-time. |
+| `adaptive_tree` | A bounded histogram regression tree with loss-based drift resets. |
 
 ## Configuration
 
@@ -84,3 +85,10 @@ README. See [offline experiments](experiments/README.md) for replay commands.
 A compatible serving consumer must use the hint to establish any admission,
 retention, offload or latency effect. This plugin supplies predictions and
 local observations; it does not manage workers or physical KV cache.
+
+## Adaptive regression tree
+
+Select `adaptive_tree` to test this optional learner. A bounded histogram regression tree with loss-based drift resets. It tests nonlinear timing patterns while limiting depth to four and state to 31 nodes. It is an experimental bounded tree, not a full adaptive random forest.
+
+Its settings are `tree_max_depth=4`, `tree_grace_period=64`, `tree_min_leaf_samples=16`, `tree_split_confidence=0.00001`, `tree_tie_threshold=0.05`, `tree_drift_threshold=5.0`. Keep settings fixed while comparing it with
+the linear reference on the same observed gaps.
