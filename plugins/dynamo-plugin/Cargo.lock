@@ -590,8 +590,10 @@ dependencies = [
 name = "nemo-relay-dynamo-plugin"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "nemo-relay-plugin",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

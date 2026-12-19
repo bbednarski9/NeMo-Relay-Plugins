@@ -1,0 +1,12 @@
+[
+  {"session_id":"example-a","request_id":"a1","request_received_ms":100,"total_time_ms":1000},
+  {"session_id":"example-b","request_id":"b1","request_received_ms":250,"total_time_ms":200},
+  {"session_id":"example-b","request_id":"b2","request_received_ms":1450,"total_time_ms":200},
+  {"session_id":"example-a","request_id":"a2","request_received_ms":2100,"total_time_ms":1000},
+  {"session_id":"example-b","request_id":"b3","request_received_ms":2650,"total_time_ms":200},
+  {"session_id":"example-b","request_id":"b4","request_received_ms":3850,"total_time_ms":200},
+  {"session_id":"example-a","request_id":"a3","request_received_ms":4600,"total_time_ms":1000},
+  {"session_id":"example-b","request_id":"b5","request_received_ms":5050,"total_time_ms":200},
+  {"session_id":"example-a","request_id":"a4","request_received_ms":7600,"total_time_ms":1000},
+  {"session_id":"example-a","request_id":"a5","request_received_ms":11100,"total_time_ms":1000}
+]
