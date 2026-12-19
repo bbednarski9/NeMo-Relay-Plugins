@@ -20,6 +20,19 @@ any existing value for this header, regardless of capitalization. It leaves
 the message body and other headers alone. It applies to all model destinations
 in its scope, so enable it where you want to send this hint.
 
+## Prediction interface
+
+The internal `think_time` namespace contains a small predictor interface and
+its private linear reference implementation. Predictions and labels use
+`log1p(seconds)`. A single `update` method reports whether the complete example
+was applied or rejected, without inferring acceptance from a counter.
+
+Tests cover the optimizer arithmetic, bounded inputs and preservation of both
+weights and optimizer history when a later coordinate overflows.
+
+These APIs do not change the installed plugin: it still sends the fixed
+one-second header and exposes no prediction settings.
+
 ## Build and test
 
 From the repository root, run:
