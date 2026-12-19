@@ -61,9 +61,17 @@ cleans up Relay measurements; it is not a Dynamo cache TTL. An explicit
 `x-dynamo-session-final: true` discards local state and its pending label.
 This does not itself release or move Dynamo's KV cache.
 
-Prediction and updates run synchronously while session bookkeeping is ordered.
-The reference model is small, but full request overhead still needs measurement.
-There is no plugin-owned training worker or update queue in this version.
+Contextual training uses one component-owned background worker. Set
+`training_queue_capacity = 128` at the top level to bound queued plus running
+updates. A full queue skips that training sample without losing the observed
+gap. Requests read an immutable snapshot of the last completed update.
+
+The worker publishes complete model versions and discards waiting jobs on
+shutdown. Fixed, last-gap and EWMA modes start no training runtime. Trainer
+records include accepted, applied and dropped updates, queue pressure, worker
+health and snapshot age. A snapshot may lag an observation; synchronous replay
+does not simulate this publication delay. These records do not by themselves
+define a stale-prediction policy.
 
 Prediction records include the issued estimate, eventual observed gap, source,
 model sample count, update outcome and skipped-observation reason. Restarting

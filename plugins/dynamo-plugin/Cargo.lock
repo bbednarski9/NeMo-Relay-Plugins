@@ -593,6 +593,7 @@ dependencies = [
  "futures",
  "nemo-relay-plugin",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

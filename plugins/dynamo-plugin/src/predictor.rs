@@ -324,10 +324,11 @@ impl ThinkTimePredictor {
                 let features = state.features(at_ms, self.config.learner);
                 // The vector belongs to this request; keep it until its future gap is revealed.
                 captured_features = Some(features);
-                // Synchronous ownership keeps this prediction and sample count consistent.
-                let samples = model.samples();
+                // A background update may publish concurrently. One forecast uses one version.
+                let published = model.snapshot();
+                let samples = published.samples();
                 if samples >= self.config.min_samples {
-                    let log_estimate = model.predict(&features);
+                    let log_estimate = published.predict(&features);
                     if log_estimate.is_finite() && log_estimate >= 0.0 {
                         let estimate_ms = log_estimate
                             .min(self.config.learner.max_target_seconds.ln_1p())
@@ -477,6 +478,76 @@ mod tests {
     use super::*;
 
     #[derive(Debug)]
+    struct FrozenPrediction {
+        value: f64,
+        samples: u64,
+    }
+
+    impl crate::think_time::PredictionModel for FrozenPrediction {
+        fn predict(&self, _: &Features) -> f64 {
+            self.value
+        }
+
+        fn samples(&self) -> u64 {
+            self.samples
+        }
+    }
+
+    #[derive(Debug)]
+    struct QueuedLearner(std::sync::atomic::AtomicU64);
+
+    impl OnlineLearner for QueuedLearner {
+        fn predict(&self, _: &Features) -> f64 {
+            panic!("prediction must use the captured snapshot")
+        }
+
+        fn samples(&self) -> u64 {
+            panic!("version must come from the captured snapshot")
+        }
+
+        fn snapshot(&self) -> std::sync::Arc<dyn crate::think_time::PredictionModel> {
+            let samples = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::sync::Arc::new(FrozenPrediction {
+                value: (samples as f64).ln_1p(),
+                samples,
+            })
+        }
+
+        fn update(&mut self, _: &Features, _: f64) -> UpdateOutcome {
+            UpdateOutcome::Queued
+        }
+    }
+
+    /// Enqueueing a label is not an applied update; a forecast reads exactly one version.
+    #[test]
+    fn queued_updates_preserve_gap_tracking_and_use_one_frozen_prediction() {
+        let mut predictor = ThinkTimePredictor::with_learner(
+            PredictorConfig {
+                mode: PredictionMode::Linear,
+                ..PredictorConfig::default()
+            },
+            Some(Box::new(QueuedLearner(std::sync::atomic::AtomicU64::new(
+                3,
+            )))),
+        )
+        .unwrap();
+        let first = predictor.on_arrival("session", "first", 0);
+        let prediction = first.new_prediction.clone().unwrap();
+        assert_eq!(prediction.samples, 3);
+        assert!((prediction.estimate_ms - 3000.0).abs() < 1e-9);
+        predictor.on_completion(first.token.as_ref().unwrap(), 10);
+        let next = predictor.on_arrival("session", "second", 110);
+        assert_eq!(next.observed_gap_ms, Some(100));
+        assert_eq!(next.update_status, Some(UpdateOutcome::Queued));
+        assert!(!next.model_updated());
+        assert!(next.gap_observed());
+        assert_eq!(next.prior_prediction, Some(prediction));
+        let forecast = next.new_prediction.unwrap();
+        assert_eq!(forecast.samples, 4);
+        assert!((forecast.estimate_ms - 4000.0).abs() < 1e-9);
+    }
+
+    #[derive(Debug)]
     struct RecordingLearner {
         labels: std::sync::Arc<std::sync::Mutex<Vec<(Features, f64)>>>,
     }
@@ -493,6 +564,13 @@ mod tests {
 
         fn samples(&self) -> u64 {
             self.labels.lock().unwrap().len() as u64
+        }
+
+        fn snapshot(&self) -> std::sync::Arc<dyn crate::think_time::PredictionModel> {
+            std::sync::Arc::new(FrozenPrediction {
+                value: self.predict(&[0.0; 8]),
+                samples: self.samples(),
+            })
         }
     }
 
@@ -556,6 +634,13 @@ mod tests {
         }
         fn samples(&self) -> u64 {
             3
+        }
+
+        fn snapshot(&self) -> std::sync::Arc<dyn crate::think_time::PredictionModel> {
+            std::sync::Arc::new(FrozenPrediction {
+                value: self.0,
+                samples: 3,
+            })
         }
     }
 

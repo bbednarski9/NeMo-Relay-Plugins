@@ -169,11 +169,19 @@ def pooled_learner_smoke(bundle, relay, response, request):
                         raise AssertionError("shadow learner must keep the fixed hint")
                     continue
 
-                if learned == 1 or send("new-session") == 1:
+                # New probe sessions do not create extra labels while publication catches up.
+                deadline = time.monotonic() + 5
+                attempt = 0
+                while send(f"publication-probe-{attempt}") == 1:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f"{mode} did not publish its learned model")
+                    attempt += 1
+                    time.sleep(0.02)
+                if send("training-session") == 1 or send("new-session") == 1:
                     raise AssertionError(f"{mode} did not deliver learned and pooled hints")
 
                 if mode == "linear":
-                    # Two rounds reveal independent gaps under concurrent requests.
+                    # Two rounds reveal independent gaps while requests share one snapshot.
                     sessions = [f"burst-session-{index}" for index in range(8)]
                     with ThreadPoolExecutor(max_workers=8) as executor:
                         list(executor.map(send, sessions))

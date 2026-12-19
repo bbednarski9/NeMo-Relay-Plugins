@@ -6,6 +6,8 @@
 mod linear;
 
 use linear::LinearRegressor;
+use std::sync::Arc;
+
 use serde_json::{Map, Value, json};
 
 pub(crate) const FEATURE_COUNT: usize = 8;
@@ -112,10 +114,21 @@ impl LearnerConfig {
     }
 }
 
-/// Whether a complete synchronous update was applied or rejected.
+/// A published model version whose predictions are unaffected by later learner updates.
+pub(crate) trait PredictionModel: Send + Sync + std::fmt::Debug + 'static {
+    /// Return a finite, nonnegative log-time estimate from this model version.
+    fn predict(&self, features: &Features) -> f64;
+    /// Accepted labels included in this model version.
+    fn samples(&self) -> u64;
+}
+
+/// Whether an update was applied immediately, accepted for later work, or refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpdateOutcome {
     Applied,
+    Queued,
+    QueueFull,
+    Stopped,
     Rejected,
 }
 
@@ -123,6 +136,9 @@ impl UpdateOutcome {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
+            Self::Queued => "queued",
+            Self::QueueFull => "queue_full",
+            Self::Stopped => "stopped",
             Self::Rejected => "rejected",
         }
     }
@@ -133,10 +149,26 @@ impl UpdateOutcome {
 pub(crate) trait OnlineLearner: Send + std::fmt::Debug + 'static {
     /// Return a finite, nonnegative log-time estimate without changing the model.
     fn predict(&self, features: &Features) -> f64;
-    /// Apply the complete example, or reject it without changing model state.
+    /// Apply or enqueue an example; rejected updates leave model state unchanged.
     fn update(&mut self, features: &Features, target: f64) -> UpdateOutcome;
     /// Cumulative accepted labels; rejected updates leave this count unchanged.
     fn samples(&self) -> u64;
+    /// Capture parameters and label count together, independently of future updates.
+    fn snapshot(&self) -> Arc<dyn PredictionModel>;
+}
+
+// Wrapping the clone keeps prediction methods distinct from the mutable learner API.
+#[derive(Debug)]
+struct FrozenModel<T>(T);
+
+impl<T: OnlineLearner + Sync> PredictionModel for FrozenModel<T> {
+    fn predict(&self, features: &Features) -> f64 {
+        OnlineLearner::predict(&self.0, features)
+    }
+
+    fn samples(&self) -> u64 {
+        OnlineLearner::samples(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,10 +187,82 @@ pub(crate) fn build_learner(kind: LearnerKind, config: LearnerConfig) -> Box<dyn
 mod tests {
     use super::*;
 
+    fn example_features() -> Features {
+        [1.0, 1.0, 0.2, 0.3, 0.1, 0.1, 0.1, 0.2]
+    }
+
+    const KINDS: [LearnerKind; 1] = [LearnerKind::Linear];
+
+    #[test]
+    fn published_snapshots_keep_parameters_and_sample_count_after_later_updates() {
+        let features = example_features();
+        for kind in KINDS {
+            let mut learner = build_learner(kind, LearnerConfig::default());
+            let frozen = learner.snapshot();
+            let initial = frozen.predict(&features);
+            assert_eq!(frozen.samples(), 0);
+            for _ in 0..128 {
+                assert_eq!(learner.update(&features, 3.0), UpdateOutcome::Applied);
+            }
+            let current = learner.snapshot();
+            assert_eq!(current.samples(), 128);
+            assert!((current.predict(&features) - initial).abs() > 0.001);
+            assert_eq!(frozen.samples(), 0);
+            assert_eq!(frozen.predict(&features), initial);
+        }
+    }
+
+    #[test]
+    fn snapshots_are_shareable_while_the_owned_learner_changes() {
+        let features = example_features();
+        let mut learner = build_learner(LearnerKind::Linear, LearnerConfig::default());
+        let frozen = learner.snapshot();
+        let initial = frozen.predict(&features);
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let snapshot = Arc::clone(&frozen);
+            let ready = Arc::clone(&barrier);
+            readers.push(std::thread::spawn(move || {
+                ready.wait();
+                for _ in 0..10000 {
+                    assert_eq!(snapshot.predict(&features), initial);
+                    assert_eq!(snapshot.samples(), 0);
+                }
+            }));
+        }
+        barrier.wait();
+        for _ in 0..512 {
+            assert_eq!(learner.update(&features, 2.5), UpdateOutcome::Applied);
+        }
+        for reader in readers {
+            reader.join().expect("snapshot reader");
+        }
+        assert_eq!(learner.snapshot().samples(), 512);
+        assert_eq!(frozen.samples(), 0);
+    }
+
+    #[test]
+    fn rejected_updates_do_not_advance_or_change_a_published_model() {
+        let features = example_features();
+        for kind in KINDS {
+            let mut learner = build_learner(kind, LearnerConfig::default());
+            assert_eq!(learner.update(&features, 2.0), UpdateOutcome::Applied);
+            let before = learner.snapshot();
+            assert_eq!(learner.update(&features, f64::NAN), UpdateOutcome::Rejected);
+            let after = learner.snapshot();
+            assert_eq!(after.samples(), before.samples());
+            assert_eq!(after.predict(&features), before.predict(&features));
+        }
+    }
+
     #[test]
     fn update_outcomes_have_distinct_stable_names() {
         for (outcome, name) in [
             (UpdateOutcome::Applied, "applied"),
+            (UpdateOutcome::Queued, "queued"),
+            (UpdateOutcome::QueueFull, "queue_full"),
+            (UpdateOutcome::Stopped, "stopped"),
             (UpdateOutcome::Rejected, "rejected"),
         ] {
             assert_eq!(outcome.as_str(), name);

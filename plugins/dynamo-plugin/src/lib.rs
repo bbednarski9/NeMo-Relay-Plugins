@@ -5,6 +5,7 @@
 
 mod predictor;
 mod think_time;
+mod trainer;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -16,11 +17,13 @@ use std::time::Instant;
 use futures::Stream;
 use nemo_relay_plugin::{
     ConfigDiagnostic, DiagnosticLevel, Json, LlmInputStream, LlmJsonAsyncStream, LlmRequest,
-    LlmRequestInterceptOutcome, Plugin, PluginContext, PluginError, PluginFuture, PluginRuntime,
+    LlmRequestInterceptOutcome, NativeExecutorConfig, Plugin, PluginContext, PluginError,
+    PluginFuture, PluginRuntime,
 };
 use serde_json::{Map, json};
 
-use think_time::{FEATURE_NAMES, FEATURE_SCHEMA, LearnerConfig};
+use think_time::{FEATURE_NAMES, FEATURE_SCHEMA, LearnerConfig, build_learner};
+use trainer::TrainerHandle;
 
 use predictor::{
     ArrivalSnapshot, Prediction, PredictionMode, PredictorConfig, RequestToken, ThinkTimePredictor,
@@ -37,13 +40,14 @@ struct DynamoPlugin;
 struct Config {
     predictor: PredictorConfig,
     shadow: bool,
+    training_queue_capacity: usize,
 }
 
 fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
     for key in values.keys() {
         if !matches!(
             key.as_str(),
-            "mode" | "shadow" | "alpha" | "min_samples" | "learner"
+            "mode" | "shadow" | "alpha" | "min_samples" | "learner" | "training_queue_capacity"
         ) {
             return Err(format!("Unknown Dynamo plugin setting: {key}"));
         }
@@ -71,8 +75,20 @@ fn parse_config(values: &Map<String, Json>) -> Result<Config, String> {
         None => true,
         Some(value) => value.as_bool().ok_or("shadow must be a boolean")?,
     };
+    let training_queue_capacity = match values.get("training_queue_capacity") {
+        None => 128,
+        Some(value) => value
+            .as_u64()
+            .filter(|value| (1..=65_536).contains(value))
+            .ok_or("training_queue_capacity must be an integer between 1 and 65536")?
+            as usize,
+    };
     ThinkTimePredictor::new(predictor)?;
-    Ok(Config { predictor, shadow })
+    Ok(Config {
+        predictor,
+        shadow,
+        training_queue_capacity,
+    })
 }
 
 /// Replace every case variant without changing content or unrelated headers.
@@ -124,6 +140,7 @@ fn observe_arrival(
 /// State belongs to this installed component, rather than a serving worker.
 struct ObservationState {
     predictor: Mutex<ThinkTimePredictor>,
+    trainer: Option<TrainerHandle>,
     runtime: PluginRuntime,
     config: Config,
     started: Instant,
@@ -132,9 +149,29 @@ struct ObservationState {
 
 impl ObservationState {
     fn new(config: Config, context: &PluginContext<'_>) -> nemo_relay_plugin::Result<Self> {
-        let predictor = ThinkTimePredictor::new(config.predictor)?;
+        let trainer = if let Some(kind) = config.predictor.mode.learner_kind() {
+            let (handle, worker) = trainer::channel(
+                build_learner(kind, config.predictor.learner),
+                config.training_queue_capacity,
+            )?;
+            // The SDK owns cancellation and joins this work when the component closes.
+            drop(context.spawn(async move {
+                worker.run().await;
+                Ok(())
+            })?);
+            Some(handle)
+        } else {
+            None
+        };
+        let predictor = ThinkTimePredictor::with_learner(
+            config.predictor,
+            trainer
+                .as_ref()
+                .map(|handle| Box::new(handle.clone()) as Box<dyn think_time::OnlineLearner>),
+        )?;
         Ok(Self {
             predictor: Mutex::new(predictor),
+            trainer,
             runtime: context.runtime(),
             config,
             started: Instant::now(),
@@ -202,6 +239,7 @@ impl ObservationState {
             "learned": arrival.as_ref().is_some_and(|value| value.gap_observed()),
             "model_updated": arrival.as_ref().is_some_and(|value| value.model_updated()),
             "update_status": arrival.as_ref().and_then(|value| value.update_status.map(think_time::UpdateOutcome::as_str)),
+            "trainer": self.trainer.as_ref().map(|trainer| trainer.stats().as_json()),
             "training_target_capped": arrival.as_ref().is_some_and(|value| value.training_target_capped),
             "skip_reason": if session.is_none() { Some("missing_or_ambiguous_session") }
                 else if session_final { Some("session_final") }
@@ -358,6 +396,18 @@ impl Plugin for DynamoPlugin {
         false
     }
 
+    fn executor_config_for_component(
+        &self,
+        config: &Map<String, Json>,
+    ) -> nemo_relay_plugin::Result<Option<NativeExecutorConfig>> {
+        let config = parse_config(config)?;
+        Ok(config
+            .predictor
+            .mode
+            .learner_kind()
+            .map(|_| NativeExecutorConfig { worker_threads: 1 }))
+    }
+
     fn validate(&self, config: &Map<String, Json>) -> Vec<ConfigDiagnostic> {
         match parse_config(config) {
             Ok(_) => Vec::new(),
@@ -399,7 +449,10 @@ impl Plugin for DynamoPlugin {
                     "features": FEATURE_NAMES,
                     "target": "log1p_seconds",
                     "learner": state.config.predictor.learner.as_json(),
-                    "update_policy": "synchronous_session_history",
+                    "update_policy": if state.trainer.is_some() {
+                        "bounded_background_worker"
+                    } else { "synchronous_session_history" },
+                    "training_queue_capacity": state.config.training_queue_capacity,
                 }),
             );
             let unary_state = Arc::clone(&state);
@@ -502,22 +555,26 @@ mod tests {
             json!({"alpha":0}),
             json!({"min_samples":0}),
             json!({"unexpected":true}),
+            json!({"training_queue_capacity":0}),
+            json!({"training_queue_capacity":65_537}),
+            json!({"training_queue_capacity":1.5}),
         ] {
             assert!(parse_config(value.as_object().unwrap()).is_err());
         }
     }
 
-    /// Synchronous prediction uses no plugin-owned training runtime.
+    /// Baselines need no executor. Contextual models share one component-owned worker.
     #[test]
-    fn synchronous_modes_need_no_background_runtime() {
+    fn only_contextual_modes_start_a_background_runtime() {
         for mode in PredictionMode::ALL {
-            let values = json!({"mode":mode.as_str()});
-            assert!(
-                DynamoPlugin
-                    .executor_config_for_component(values.as_object().unwrap())
-                    .unwrap()
-                    .is_none()
-            );
+            let values = json!({"mode": mode.as_str(), "training_queue_capacity": 1});
+            let config = values.as_object().unwrap();
+            let executor = DynamoPlugin.executor_config_for_component(config).unwrap();
+            assert_eq!(executor.is_some(), mode.learner_kind().is_some());
+            if let Some(executor) = executor {
+                assert_eq!(executor.worker_threads, 1);
+            }
+            assert_eq!(parse_config(config).unwrap().training_queue_capacity, 1);
         }
     }
 

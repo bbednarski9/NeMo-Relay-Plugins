@@ -8,7 +8,7 @@ use super::{FEATURE_COUNT, Features, LearnerConfig, OnlineLearner, Optimizer, Up
 const ADAGRAD_EPSILON: f64 = 1e-8;
 
 /// A pooled linear model with a bounded residual gradient.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct LinearRegressor {
     config: LearnerConfig,
     weights: Features,
@@ -30,6 +30,10 @@ impl LinearRegressor {
 }
 
 impl OnlineLearner for LinearRegressor {
+    fn snapshot(&self) -> std::sync::Arc<dyn super::PredictionModel> {
+        std::sync::Arc::new(super::FrozenModel(self.clone()))
+    }
+
     fn predict(&self, features: &Features) -> f64 {
         bounded_prediction(&self.weights, features, &self.config)
     }
